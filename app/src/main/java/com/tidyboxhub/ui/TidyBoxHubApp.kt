@@ -77,6 +77,12 @@ fun TidyBoxHubApp(vm: FileCraftViewModel = viewModel()) {
         if (uris.isNotEmpty()) vm.addPdfs(uris)
     }
 
+    val sourceFilePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments()
+    ) { uris ->
+        if (uris.isNotEmpty()) vm.addSourceFiles(uris)
+    }
+
     val mergeOutputPicker = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.CreateDocument("application/pdf")
     ) { uri ->
@@ -149,6 +155,9 @@ fun TidyBoxHubApp(vm: FileCraftViewModel = viewModel()) {
                             onAddFolder = { folderPicker.launch(null) },
                             onRemoveFolder = vm::removeFolder,
                             onClearFolders = vm::clearFolders,
+                            onAddFiles = { sourceFilePicker.launch(arrayOf("*/*")) },
+                            onRemoveFile = vm::removeSourceFile,
+                            onClearFiles = vm::clearSourceFiles,
                             onExactDedup = vm::runExactDedup,
                             onSimilar = vm::runSimilarImages,
                             onSetRecursive = vm::setRecursive,

@@ -18,6 +18,7 @@ import java.util.UUID
 data class UiState(
     val selectedFolders: List<Uri> = emptyList(),
     val selectedFolderNames: List<String> = emptyList(),
+    val pickedSourceFiles: List<PickedSourceFile> = emptyList(),
     val pickedPdfs: List<PickedPdfFile> = emptyList(),
     val rules: List<SortingRule> = emptyList(),
     val undoBatches: List<UndoBatch> = emptyList(),
@@ -85,6 +86,42 @@ class FileCraftViewModel(app: Application) : AndroidViewModel(app) {
 
     fun clearFolders() {
         _state.update { it.copy(selectedFolders = emptyList(), selectedFolderNames = emptyList()) }
+    }
+
+    fun addSourceFiles(uris: List<Uri>) {
+        val list = uris.map { uri ->
+            val (name, size, mime) = engine.saf.getSingleDocumentMetaFull(uri)
+            // Take persistable permission when possible so files remain readable later
+            try {
+                val flags = android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION or
+                    android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION
+                getApplication<Application>().contentResolver.takePersistableUriPermission(uri, flags)
+            } catch (_: Exception) {
+            }
+            PickedSourceFile(
+                uriString = uri.toString(),
+                displayName = name,
+                mimeType = mime,
+                sizeBytes = size
+            )
+        }
+        _state.update { s ->
+            val existing = s.pickedSourceFiles.map { it.uriString }.toSet()
+            val fresh = list.filter { it.uriString !in existing }
+            s.copy(pickedSourceFiles = s.pickedSourceFiles + fresh)
+        }
+        list.forEach { log(LogLevel.INFO, "[+] ملف: ${it.displayName}") }
+    }
+
+    fun removeSourceFile(index: Int) {
+        _state.update { s ->
+            if (index !in s.pickedSourceFiles.indices) s
+            else s.copy(pickedSourceFiles = s.pickedSourceFiles.toMutableList().also { it.removeAt(index) })
+        }
+    }
+
+    fun clearSourceFiles() {
+        _state.update { it.copy(pickedSourceFiles = emptyList()) }
     }
 
     fun addPdfs(uris: List<Uri>) {
@@ -201,13 +238,15 @@ class FileCraftViewModel(app: Application) : AndroidViewModel(app) {
 
     fun runExactDedup() {
         val folders = _state.value.selectedFolders
-        if (folders.isEmpty()) {
-            log(LogLevel.WARN, "[!] اختر مجلدًا واحدًا على الأقل.")
+        val files = _state.value.pickedSourceFiles
+        if (folders.isEmpty() && files.isEmpty()) {
+            log(LogLevel.WARN, "[!] اختر مجلدًا أو ملفات على الأقل.")
             return
         }
         startWork {
             val (dups, reclaim) = engine.scanDuplicatesPlan(
                 rootUris = folders,
+                pickedFiles = files,
                 recursive = _state.value.recursive,
                 isCancelled = ::isCancelled,
                 onProgress = { p, label ->

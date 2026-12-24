@@ -64,10 +64,88 @@ class SafFileSystem(private val context: Context) {
         isCancelled: () -> Boolean,
         onCount: (Int) -> Unit = {}
     ): List<SafFileItem> {
+        // Prefer DocumentsContract query – much faster than DocumentFile.listFiles() on large trees.
+        val queried = tryQueryTree(treeUri, recursive, isCancelled, onCount)
+        if (queried != null) return queried
         val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
         val result = mutableListOf<SafFileItem>()
         scanRecursive(root, treeUri.toString(), "", recursive, isCancelled, result, onCount)
         return result
+    }
+
+    /**
+     * Fast path via DocumentsContract cursor. Returns null if the provider rejects the query.
+     */
+    private fun tryQueryTree(
+        treeUri: Uri,
+        recursive: Boolean,
+        isCancelled: () -> Boolean,
+        onCount: (Int) -> Unit
+    ): List<SafFileItem>? {
+        return try {
+            val treeDocId = DocumentsContract.getTreeDocumentId(treeUri)
+            val result = mutableListOf<SafFileItem>()
+            val queue = ArrayDeque<Pair<String, String>>() // documentId to relativePath
+            queue.add(treeDocId to "")
+            var reported = 0
+
+            while (queue.isNotEmpty()) {
+                if (isCancelled()) return result
+                val (parentDocId, parentRel) = queue.removeFirst()
+                val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
+                context.contentResolver.query(
+                    childrenUri,
+                    arrayOf(
+                        DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                        DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                        DocumentsContract.Document.COLUMN_MIME_TYPE,
+                        DocumentsContract.Document.COLUMN_SIZE
+                    ),
+                    null,
+                    null,
+                    null
+                )?.use { cursor ->
+                    val idIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+                    val nameIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val mimeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_MIME_TYPE)
+                    val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
+                    if (idIdx < 0 || nameIdx < 0) return@use
+                    while (cursor.moveToNext()) {
+                        if (isCancelled()) return result
+                        val docId = cursor.getString(idIdx) ?: continue
+                        val name = cursor.getString(nameIdx) ?: continue
+                        val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
+                        val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                        val childRel = if (parentRel.isEmpty()) name else "$parentRel/$name"
+                        if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
+                            if (recursive) queue.add(docId to childRel)
+                        } else {
+                            val docUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, docId)
+                            val parentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, parentDocId)
+                            result.add(
+                                SafFileItem(
+                                    treeUriString = treeUri.toString(),
+                                    documentId = docUri.toString(),
+                                    parentDocumentId = parentUri.toString(),
+                                    name = name,
+                                    relativePath = childRel,
+                                    sizeBytes = size,
+                                    mimeType = mime
+                                )
+                            )
+                            if (result.size - reported >= 100) {
+                                reported = result.size
+                                onCount(result.size)
+                            }
+                        }
+                    }
+                }
+            }
+            if (result.isNotEmpty()) onCount(result.size)
+            result
+        } catch (_: Exception) {
+            null
+        }
     }
 
     private fun scanRecursive(
@@ -80,7 +158,11 @@ class SafFileSystem(private val context: Context) {
         onCount: (Int) -> Unit
     ) {
         if (isCancelled()) return
-        val children = dir.listFiles()
+        val children = try {
+            dir.listFiles()
+        } catch (_: Exception) {
+            return
+        }
         for (child in children) {
             if (isCancelled()) return
             val name = child.name ?: continue
@@ -93,7 +175,7 @@ class SafFileSystem(private val context: Context) {
                 out.add(
                     SafFileItem(
                         treeUriString = treeUriString,
-                        documentId = child.uri.toString(), // we store full document URI for simplicity
+                        documentId = child.uri.toString(),
                         parentDocumentId = dir.uri.toString(),
                         name = name,
                         relativePath = childRel,
@@ -101,7 +183,7 @@ class SafFileSystem(private val context: Context) {
                         mimeType = child.type ?: ""
                     )
                 )
-                if (out.size % 50 == 0) onCount(out.size)
+                if (out.size % 100 == 0) onCount(out.size)
             }
         }
     }
@@ -225,20 +307,32 @@ class SafFileSystem(private val context: Context) {
     }
 
     fun getSingleDocumentMetaWithMime(uri: Uri): Pair<String, Long> {
+        val (name, size, _) = getSingleDocumentMetaFull(uri)
+        return name to size
+    }
+
+    /** Returns displayName, sizeBytes, mimeType for a single document URI. */
+    fun getSingleDocumentMetaFull(uri: Uri): Triple<String, Long, String> {
         var name = uri.lastPathSegment ?: "unknown"
         var size = 0L
+        var mime = ""
         try {
             context.contentResolver.query(uri, null, null, null, null)?.use { cursor ->
                 if (cursor.moveToFirst()) {
                     val nameIdx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
                     val sizeIdx = cursor.getColumnIndex(OpenableColumns.SIZE)
+                    val mimeIdx = cursor.getColumnIndex("mime_type")
                     if (nameIdx >= 0) name = cursor.getString(nameIdx) ?: name
                     if (sizeIdx >= 0) size = cursor.getLong(sizeIdx)
+                    if (mimeIdx >= 0) mime = cursor.getString(mimeIdx) ?: ""
                 }
+            }
+            if (mime.isBlank()) {
+                mime = context.contentResolver.getType(uri) ?: ""
             }
         } catch (_: Exception) {
         }
-        return name to size
+        return Triple(name, size, mime)
     }
 
     fun deleteEmptyDirectories(treeUri: Uri, isCancelled: () -> Boolean = { false }): Int {

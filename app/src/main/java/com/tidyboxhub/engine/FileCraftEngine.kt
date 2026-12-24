@@ -121,14 +121,27 @@ class FileCraftEngine(private val context: Context) {
     ): Pair<List<SafFileItem>, Long> = coroutineScope {
         onLog(LogLevel.INFO, "[+] بدء فحص التكرارات عبر ${rootUris.size} مجلد و ${pickedFiles.size} ملف...")
         val allFiles = mutableListOf<SafFileItem>()
+        val folderTotal = rootUris.size.coerceAtLeast(1)
 
-        for (uri in rootUris) {
+        for ((folderIndex, uri) in rootUris.withIndex()) {
             if (isCancelled()) return@coroutineScope emptyList<SafFileItem>() to 0L
-            onLog(LogLevel.INFO, "    • ${saf.getTreeDisplayName(uri)}")
+            val folderName = saf.getTreeDisplayName(uri)
+            onLog(LogLevel.INFO, "    • $folderName")
+            onProgress(
+                0.05f * (folderIndex + 1) / folderTotal,
+                "[…] مسح المجلد: $folderName (${folderIndex + 1}/$folderTotal)"
+            )
             val scanned = saf.scanFiles(uri, recursive, isCancelled) { count ->
-                onLog(LogLevel.PROGRESS, "[…] مسح الملفات: $count ملف...")
+                onProgress(
+                    0.05f * (folderIndex + 0.5f) / folderTotal,
+                    "[…] $folderName: $count ملف..."
+                )
+                if (count % 500 == 0) {
+                    onLog(LogLevel.PROGRESS, "[…] مسح الملفات: $count ملف...")
+                }
             }
             allFiles.addAll(scanned)
+            onLog(LogLevel.INFO, "      → ${scanned.size} ملف من $folderName")
         }
 
         for (picked in pickedFiles) {
@@ -162,7 +175,7 @@ class FileCraftEngine(private val context: Context) {
         // Stage 2 – partial hash
         onLog(LogLevel.PROGRESS, "[…] البصمة السريعة لـ ${candidates.size} مرشح...")
         val semaphore = Semaphore(4)
-        var donePartial = 0
+        val donePartial = java.util.concurrent.atomic.AtomicInteger(0)
         val partialPairs = candidates.map { item ->
             async(Dispatchers.IO) {
                 if (isCancelled()) return@async item to null
@@ -173,9 +186,9 @@ class FileCraftEngine(private val context: Context) {
                         saf.openInputStream(Uri.parse(item.treeUriString), item.documentId)
                     }
                     val hash = stream?.use { HashingEngine.partialHash(it, item.sizeBytes) }
-                    donePartial++
-                    if (donePartial % 100 == 0 || donePartial == candidates.size) {
-                        onProgress(0.4f * donePartial / candidates.size, "[…] بصمة سريعة: $donePartial/${candidates.size}")
+                    val n = donePartial.incrementAndGet()
+                    if (n % 50 == 0 || n == candidates.size) {
+                        onProgress(0.15f + 0.35f * n / candidates.size, "[…] بصمة سريعة: $n/${candidates.size}")
                     }
                     item to hash
                 }
@@ -199,7 +212,7 @@ class FileCraftEngine(private val context: Context) {
 
         // Stage 3 – full hash
         onLog(LogLevel.PROGRESS, "[…] البصمة الكاملة لـ ${fullCandidates.size} ملف...")
-        var doneFull = 0
+        val doneFull = java.util.concurrent.atomic.AtomicInteger(0)
         val fullPairs = fullCandidates.map { item ->
             async(Dispatchers.IO) {
                 if (isCancelled()) return@async item to null
@@ -210,9 +223,9 @@ class FileCraftEngine(private val context: Context) {
                         saf.openInputStream(Uri.parse(item.treeUriString), item.documentId)
                     }
                     val hash = stream?.use { HashingEngine.fullContentHash(it, isCancelled) }
-                    doneFull++
-                    if (doneFull % 50 == 0 || doneFull == fullCandidates.size) {
-                        onProgress(0.4f + 0.5f * doneFull / fullCandidates.size, "[…] بصمة كاملة: $doneFull/${fullCandidates.size}")
+                    val n = doneFull.incrementAndGet()
+                    if (n % 25 == 0 || n == fullCandidates.size) {
+                        onProgress(0.5f + 0.45f * n / fullCandidates.size, "[…] بصمة كاملة: $n/${fullCandidates.size}")
                     }
                     item to hash
                 }

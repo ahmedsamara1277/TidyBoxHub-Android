@@ -71,7 +71,7 @@ fun FolderListPanel(
         }
         if (names.isEmpty()) {
             Text(
-                "لم يُختر أي مجلد بعد.",
+                "لم يُختر أي مجلد بعد. أضف مجلدات واحداً تلو الآخر (قيود Android).",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
