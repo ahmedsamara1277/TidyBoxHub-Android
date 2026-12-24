@@ -23,41 +23,44 @@ jobs:
             echo "ERROR: Missing ANDROID_KEYSTORE_BASE64 secret"
             exit 1
           fi
-          mkdir -p signing
+          mkdir -p signing dist
           printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > signing/release.keystore
           ls -lh signing/release.keystore
-      - name: Build and sign APK
-        env:
-          STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
-          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
-          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+      - name: Build APK
         run: |
-          mkdir -p dist
           if [ -f "./gradlew" ]; then
             chmod +x ./gradlew
-            ./gradlew assembleRelease \
-              -Pandroid.injected.signing.store.file="$(pwd)/signing/release.keystore" \
-              -Pandroid.injected.signing.store.password="$STORE_PASS" \
-              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
-              -Pandroid.injected.signing.key.password="$KEY_PASS"
+            ./gradlew assembleRelease
             APK_PATH=$(find . -name "*-release.apk" | head -n 1)
           elif [ -f "./android/gradlew" ]; then
             chmod +x ./android/gradlew
-            (cd android && ./gradlew assembleRelease \
-              -Pandroid.injected.signing.store.file="$(pwd)/../signing/release.keystore" \
-              -Pandroid.injected.signing.store.password="$STORE_PASS" \
-              -Pandroid.injected.signing.key.alias="$KEY_ALIAS" \
-              -Pandroid.injected.signing.key.password="$KEY_PASS")
+            (cd android && ./gradlew assembleRelease)
             APK_PATH=$(find android -name "*-release.apk" | head -n 1)
           elif [ -f "./pubspec.yaml" ]; then
             flutter build apk --release
             APK_PATH="build/app/outputs/flutter-apk/app-release.apk"
           else
-            echo "ERROR: No Android/Gradle/Flutter project found in repository root."
+            echo "ERROR: No Android/Gradle/Flutter project found."
             exit 1
           fi
           test -n "$APK_PATH" && test -f "$APK_PATH"
-          cp "$APK_PATH" dist/TidyBoxHub-Android.apk
+          cp "$APK_PATH" dist/unsigned.apk
+      - name: Sign APK with apksigner
+        env:
+          STORE_PASS: ${{ secrets.ANDROID_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          BUILD_TOOLS=$(find "$ANDROID_HOME/build-tools" -maxdepth 1 -mindepth 1 | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -p -f 4 dist/unsigned.apk dist/aligned.apk
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks signing/release.keystore \
+            --ks-key-alias "$KEY_ALIAS" \
+            --ks-pass "pass:${STORE_PASS}" \
+            --key-pass "pass:${KEY_PASS}" \
+            --out dist/TidyBoxHub-Android.apk \
+            dist/aligned.apk
+          "$BUILD_TOOLS/apksigner" verify --print-certs dist/TidyBoxHub-Android.apk
           sha256sum dist/TidyBoxHub-Android.apk > dist/SHA256SUMS.txt
       - uses: softprops/action-gh-release@v2
         with:
