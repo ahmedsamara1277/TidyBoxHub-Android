@@ -40,6 +40,11 @@ class FileCraftEngine(private val context: Context) {
         SimpleDateFormat("HH:mm:ss", Locale.getDefault()).format(Date())
 
     companion object {
+        /** Soft cap to avoid OOM / ANR on huge trees. */
+        const val MAX_SCAN_FILES = 25_000
+        /** Concurrent content-hash streams (keep low on mid-range devices). */
+        const val HASH_CONCURRENCY = 2
+
         val LEGAL_KEYWORDS = listOf(
             "حكم", "طعن", "قضية", "استئناف", "نقض", "دعوى",
             "عقد", "هوية", "جواز", "توكيل", "مذكرة"
@@ -122,30 +127,41 @@ class FileCraftEngine(private val context: Context) {
         onLog(LogLevel.INFO, "[+] بدء فحص التكرارات عبر ${rootUris.size} مجلد و ${pickedFiles.size} ملف...")
         val allFiles = mutableListOf<SafFileItem>()
         val folderTotal = rootUris.size.coerceAtLeast(1)
+        var hitCap = false
 
         for ((folderIndex, uri) in rootUris.withIndex()) {
             if (isCancelled()) return@coroutineScope emptyList<SafFileItem>() to 0L
+            if (allFiles.size >= MAX_SCAN_FILES) {
+                hitCap = true
+                break
+            }
             val folderName = saf.getTreeDisplayName(uri)
             onLog(LogLevel.INFO, "    • $folderName")
             onProgress(
                 0.05f * (folderIndex + 1) / folderTotal,
                 "[…] مسح المجلد: $folderName (${folderIndex + 1}/$folderTotal)"
             )
-            val scanned = saf.scanFiles(uri, recursive, isCancelled) { count ->
-                onProgress(
-                    0.05f * (folderIndex + 0.5f) / folderTotal,
-                    "[…] $folderName: $count ملف..."
-                )
-                if (count % 500 == 0) {
-                    onLog(LogLevel.PROGRESS, "[…] مسح الملفات: $count ملف...")
+            val remaining = MAX_SCAN_FILES - allFiles.size
+            val scanned = saf.scanFiles(uri, recursive, isCancelled, maxFiles = remaining) { count ->
+                // Throttle UI callbacks – every 200 files is enough
+                if (count % 200 == 0) {
+                    onProgress(
+                        0.05f * (folderIndex + 0.5f) / folderTotal,
+                        "[…] $folderName: $count ملف..."
+                    )
                 }
             }
             allFiles.addAll(scanned)
             onLog(LogLevel.INFO, "      → ${scanned.size} ملف من $folderName")
+            if (scanned.size >= remaining) hitCap = true
         }
 
         for (picked in pickedFiles) {
             if (isCancelled()) return@coroutineScope emptyList<SafFileItem>() to 0L
+            if (allFiles.size >= MAX_SCAN_FILES) {
+                hitCap = true
+                break
+            }
             val resolvedSize = if (picked.sizeBytes > 0L) picked.sizeBytes
             else saf.getSingleDocumentMetaWithMime(Uri.parse(picked.uriString)).second
             allFiles.add(
@@ -161,6 +177,9 @@ class FileCraftEngine(private val context: Context) {
             )
         }
 
+        if (hitCap) {
+            onLog(LogLevel.WARN, "[!] تم بلوغ الحد الأقصى ($MAX_SCAN_FILES ملف). قلّل المجلدات أو عطّل Recursive.")
+        }
         onLog(LogLevel.SUCCESS, "[✓] تم مسح ${allFiles.size} ملف.")
         if (isCancelled()) return@coroutineScope emptyList<SafFileItem>() to 0L
 
@@ -174,7 +193,7 @@ class FileCraftEngine(private val context: Context) {
 
         // Stage 2 – partial hash
         onLog(LogLevel.PROGRESS, "[…] البصمة السريعة لـ ${candidates.size} مرشح...")
-        val semaphore = Semaphore(4)
+        val semaphore = Semaphore(HASH_CONCURRENCY)
         val donePartial = java.util.concurrent.atomic.AtomicInteger(0)
         val partialPairs = candidates.map { item ->
             async(Dispatchers.IO) {
@@ -293,9 +312,14 @@ class FileCraftEngine(private val context: Context) {
     ): List<SimilarImageGroup> = coroutineScope {
         onLog(LogLevel.INFO, "[+] بدء فحص الصور المتشابهة بصريًا...")
         val allFiles = mutableListOf<SafFileItem>()
-        for (uri in rootUris) {
+        for ((idx, uri) in rootUris.withIndex()) {
             if (isCancelled()) return@coroutineScope emptyList()
-            allFiles.addAll(saf.scanFiles(uri, recursive, isCancelled))
+            if (allFiles.size >= MAX_SCAN_FILES) break
+            val remaining = MAX_SCAN_FILES - allFiles.size
+            onProgress(0.05f * (idx + 1) / rootUris.size.coerceAtLeast(1), "[…] مسح الصور...")
+            allFiles.addAll(saf.scanFiles(uri, recursive, isCancelled, maxFiles = remaining) { c ->
+                if (c % 200 == 0) onProgress(null, "[…] مسح: $c ملف...")
+            })
         }
         val images = allFiles.filter { isImageFile(it.name, it.mimeType) }
         onLog(LogLevel.INFO, "[…] وُجد ${images.size} صورة.")

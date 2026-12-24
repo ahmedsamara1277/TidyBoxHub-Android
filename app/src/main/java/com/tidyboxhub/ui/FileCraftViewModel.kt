@@ -7,7 +7,9 @@ import androidx.lifecycle.viewModelScope
 import com.tidyboxhub.data.PreferencesRepository
 import com.tidyboxhub.engine.FileCraftEngine
 import com.tidyboxhub.model.*
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -198,7 +200,7 @@ class FileCraftViewModel(app: Application) : AndroidViewModel(app) {
 
     private fun log(level: LogLevel, msg: String) {
         _state.update { s ->
-            s.copy(logs = (s.logs + (level to msg)).takeLast(300))
+            s.copy(logs = (s.logs + (level to msg)).takeLast(120))
         }
     }
 
@@ -208,6 +210,7 @@ class FileCraftViewModel(app: Application) : AndroidViewModel(app) {
 
     fun requestStop() {
         cancelled = true
+        workerJob?.cancel()
         log(LogLevel.WARN, "[⏹] تم طلب الإيقاف...")
     }
 
@@ -219,9 +222,17 @@ class FileCraftViewModel(app: Application) : AndroidViewModel(app) {
         cancelled = false
         workerJob?.cancel()
         workerJob = viewModelScope.launch {
-            _state.update { it.copy(isBusy = true, progress = 0f, progressLabel = "") }
+            _state.update { it.copy(isBusy = true, progress = 0f, progressLabel = "جاري التحضير...") }
             try {
-                block()
+                // All heavy SAF / hashing work must run off the main thread
+                withContext(Dispatchers.IO) {
+                    block()
+                }
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                log(LogLevel.WARN, "[⏹] تم إيقاف العملية.")
+            } catch (e: OutOfMemoryError) {
+                log(LogLevel.ERROR, "[!] نفدت الذاكرة. قلّل عدد المجلدات أو عطّل المسح الفرعي.")
+                System.gc()
             } catch (e: Exception) {
                 log(LogLevel.ERROR, "[!] خطأ: ${e.message}")
             } finally {
@@ -254,8 +265,12 @@ class FileCraftViewModel(app: Application) : AndroidViewModel(app) {
                 },
                 onLog = ::log
             )
+            // Cap list kept in UI state to avoid Compose lag / memory pressure
             _state.update {
-                it.copy(lastDedupCandidates = dups, lastDedupReclaimBytes = reclaim)
+                it.copy(
+                    lastDedupCandidates = dups.take(500),
+                    lastDedupReclaimBytes = reclaim
+                )
             }
             if (dups.isEmpty()) return@startWork
 

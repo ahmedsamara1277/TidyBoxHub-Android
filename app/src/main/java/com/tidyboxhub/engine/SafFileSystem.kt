@@ -62,14 +62,15 @@ class SafFileSystem(private val context: Context) {
         treeUri: Uri,
         recursive: Boolean,
         isCancelled: () -> Boolean,
+        maxFiles: Int = Int.MAX_VALUE,
         onCount: (Int) -> Unit = {}
     ): List<SafFileItem> {
         // Prefer DocumentsContract query – much faster than DocumentFile.listFiles() on large trees.
-        val queried = tryQueryTree(treeUri, recursive, isCancelled, onCount)
+        val queried = tryQueryTree(treeUri, recursive, isCancelled, maxFiles, onCount)
         if (queried != null) return queried
         val root = DocumentFile.fromTreeUri(context, treeUri) ?: return emptyList()
         val result = mutableListOf<SafFileItem>()
-        scanRecursive(root, treeUri.toString(), "", recursive, isCancelled, result, onCount)
+        scanRecursive(root, treeUri.toString(), "", recursive, isCancelled, result, maxFiles, onCount)
         return result
     }
 
@@ -80,6 +81,7 @@ class SafFileSystem(private val context: Context) {
         treeUri: Uri,
         recursive: Boolean,
         isCancelled: () -> Boolean,
+        maxFiles: Int,
         onCount: (Int) -> Unit
     ): List<SafFileItem>? {
         return try {
@@ -90,7 +92,7 @@ class SafFileSystem(private val context: Context) {
             var reported = 0
 
             while (queue.isNotEmpty()) {
-                if (isCancelled()) return result
+                if (isCancelled() || result.size >= maxFiles) return result
                 val (parentDocId, parentRel) = queue.removeFirst()
                 val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId)
                 context.contentResolver.query(
@@ -111,7 +113,7 @@ class SafFileSystem(private val context: Context) {
                     val sizeIdx = cursor.getColumnIndex(DocumentsContract.Document.COLUMN_SIZE)
                     if (idIdx < 0 || nameIdx < 0) return@use
                     while (cursor.moveToNext()) {
-                        if (isCancelled()) return result
+                        if (isCancelled() || result.size >= maxFiles) return result
                         val docId = cursor.getString(idIdx) ?: continue
                         val name = cursor.getString(nameIdx) ?: continue
                         val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) ?: "" else ""
@@ -133,7 +135,7 @@ class SafFileSystem(private val context: Context) {
                                     mimeType = mime
                                 )
                             )
-                            if (result.size - reported >= 100) {
+                            if (result.size - reported >= 200) {
                                 reported = result.size
                                 onCount(result.size)
                             }
@@ -155,21 +157,22 @@ class SafFileSystem(private val context: Context) {
         recursive: Boolean,
         isCancelled: () -> Boolean,
         out: MutableList<SafFileItem>,
+        maxFiles: Int,
         onCount: (Int) -> Unit
     ) {
-        if (isCancelled()) return
+        if (isCancelled() || out.size >= maxFiles) return
         val children = try {
             dir.listFiles()
         } catch (_: Exception) {
             return
         }
         for (child in children) {
-            if (isCancelled()) return
+            if (isCancelled() || out.size >= maxFiles) return
             val name = child.name ?: continue
             val childRel = if (relativePath.isEmpty()) name else "$relativePath/$name"
             if (child.isDirectory) {
                 if (recursive) {
-                    scanRecursive(child, treeUriString, childRel, true, isCancelled, out, onCount)
+                    scanRecursive(child, treeUriString, childRel, true, isCancelled, out, maxFiles, onCount)
                 }
             } else if (child.isFile) {
                 out.add(
@@ -183,7 +186,7 @@ class SafFileSystem(private val context: Context) {
                         mimeType = child.type ?: ""
                     )
                 )
-                if (out.size % 100 == 0) onCount(out.size)
+                if (out.size % 200 == 0) onCount(out.size)
             }
         }
     }
